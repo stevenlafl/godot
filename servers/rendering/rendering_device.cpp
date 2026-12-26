@@ -644,6 +644,19 @@ Error RenderingDevice::blas_compact(RID p_blas) {
 	free_compacted_size_queries.push_back(blas->compacted_size_query);
 	blas->compacted_size_query = UINT32_MAX;
 
+	// It won't be built again, so it outlives the buffers it was built from.
+	LocalVector<RID> sources;
+	if (const HashSet<RID> *dependencies = reverse_dependency_map.getptr(p_blas)) {
+		for (const RID &source : *dependencies) {
+			sources.push_back(source);
+		}
+	}
+	for (const RID &source : sources) {
+		_remove_dependency(p_blas, source);
+	}
+	blas->draw_trackers.clear();
+	blas->untracked_buffers.clear();
+
 	// The address changed, so what refers to it must be built again.
 	_blas_remove_tlas_dependencies(blas, p_blas);
 
