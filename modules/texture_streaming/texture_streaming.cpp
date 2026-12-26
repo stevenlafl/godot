@@ -469,6 +469,10 @@ uint32_t TextureStreaming::feedback_buffer_material_index(RID p_material) {
 	if (_buffer) {
 		// material_info_owner.get_index() is thread-safe (only reads from RID_Owner which is thread-safe)
 		uint32_t index = material_info_owner.get_index(p_material);
+		if (index >= _buffer->buffer_size / sizeof(uint32_t)) {
+			// Added after this buffer was sized. The next one will have room for it.
+			return UINT32_MAX;
+		}
 		if (_buffer->rid_map.size() <= (index + 1)) {
 			_buffer->rid_map.resize(index + 1);
 		}
