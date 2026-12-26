@@ -1577,6 +1577,8 @@ Error RenderingDeviceDriverVulkan::_initialize_device(const LocalVector<VkDevice
 			device_functions.DestroyAccelerationStructureKHR = PFN_vkDestroyAccelerationStructureKHR(functions.GetDeviceProcAddr(vk_device, "vkDestroyAccelerationStructureKHR"));
 			device_functions.GetAccelerationStructureBuildSizesKHR = PFN_vkGetAccelerationStructureBuildSizesKHR(functions.GetDeviceProcAddr(vk_device, "vkGetAccelerationStructureBuildSizesKHR"));
 			device_functions.CmdBuildAccelerationStructuresKHR = PFN_vkCmdBuildAccelerationStructuresKHR(functions.GetDeviceProcAddr(vk_device, "vkCmdBuildAccelerationStructuresKHR"));
+			device_functions.CmdWriteAccelerationStructuresPropertiesKHR = PFN_vkCmdWriteAccelerationStructuresPropertiesKHR(functions.GetDeviceProcAddr(vk_device, "vkCmdWriteAccelerationStructuresPropertiesKHR"));
+			device_functions.CmdCopyAccelerationStructureKHR = PFN_vkCmdCopyAccelerationStructureKHR(functions.GetDeviceProcAddr(vk_device, "vkCmdCopyAccelerationStructureKHR"));
 		}
 
 		if (enabled_device_extension_names.has(VK_KHR_RAY_TRACING_PIPELINE_EXTENSION_NAME)) {
@@ -6545,6 +6547,57 @@ uint32_t RenderingDeviceDriverVulkan::acceleration_structure_get_scratch_size_by
 	return accel_info->scratch_size;
 }
 
+RDD::QueryPoolID RenderingDeviceDriverVulkan::compacted_size_query_pool_create(uint32_t p_query_count) {
+#if VULKAN_RAYTRACING_ENABLED
+	if (device_functions.CmdWriteAccelerationStructuresPropertiesKHR == nullptr || device_functions.CmdCopyAccelerationStructureKHR == nullptr) {
+		return QueryPoolID();
+	}
+
+	VkQueryPoolCreateInfo query_pool_create_info = {};
+	query_pool_create_info.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
+	query_pool_create_info.queryType = VK_QUERY_TYPE_ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR;
+	query_pool_create_info.queryCount = p_query_count;
+
+	VkQueryPool vk_query_pool = VK_NULL_HANDLE;
+	VkResult err = vkCreateQueryPool(vk_device, &query_pool_create_info, VKC::get_allocation_callbacks(VK_OBJECT_TYPE_QUERY_POOL), &vk_query_pool);
+	ERR_FAIL_COND_V_MSG(err, QueryPoolID(), vformat("Couldn't create Vulkan query pool (VkResult error %d).", err));
+	return QueryPoolID(vk_query_pool);
+#else
+	return QueryPoolID();
+#endif
+}
+
+void RenderingDeviceDriverVulkan::compacted_size_query_pool_free(QueryPoolID p_pool_id) {
+	vkDestroyQueryPool(vk_device, (VkQueryPool)p_pool_id.id, VKC::get_allocation_callbacks(VK_OBJECT_TYPE_QUERY_POOL));
+}
+
+uint64_t RenderingDeviceDriverVulkan::compacted_size_query_get_result(QueryPoolID p_pool_id, uint32_t p_query) {
+	uint64_t size = 0;
+	VkResult err = vkGetQueryPoolResults(vk_device, (VkQueryPool)p_pool_id.id, p_query, 1, sizeof(uint64_t), &size, sizeof(uint64_t), VK_QUERY_RESULT_64_BIT);
+	return err == VK_SUCCESS ? size : 0;
+}
+
+RDD::AccelerationStructureID RenderingDeviceDriverVulkan::blas_create_compacted(uint64_t p_size) {
+#if VULKAN_RAYTRACING_ENABLED
+	AccelerationStructureInfo *accel_info = VersatileResource::allocate<AccelerationStructureInfo>(resources_allocator);
+	accel_info->build_info = {};
+
+	VkAccelerationStructureBuildSizesInfoKHR size_info = {};
+	size_info.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR;
+	size_info.accelerationStructureSize = p_size;
+	_acceleration_structure_create(VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR, size_info, accel_info);
+
+	if (accel_info->vk_acceleration_structure == VK_NULL_HANDLE) {
+		acceleration_structure_free(AccelerationStructureID(accel_info));
+		return AccelerationStructureID();
+	}
+
+	return AccelerationStructureID(accel_info);
+#else
+	return AccelerationStructureID();
+#endif
+}
+
 VkStridedDeviceAddressRegionKHR RenderingDeviceDriverVulkan::_sbt_to_vk_strided_device_address_region(const ShaderBindingTable &p_sbt) {
 	VkStridedDeviceAddressRegionKHR vk_strided_device_address_region = {};
 	if (p_sbt.buffer) {
@@ -6590,6 +6643,29 @@ void RenderingDeviceDriverVulkan::command_build_tlas(CommandBufferID p_cmd_buffe
 	const VkAccelerationStructureBuildRangeInfoKHR *range_infos = accel_info->range_infos.ptr();
 
 	device_functions.CmdBuildAccelerationStructuresKHR(command_buffer->vk_command_buffer, 1, build_info, &range_infos);
+#endif
+}
+
+void RenderingDeviceDriverVulkan::command_query_compacted_size(CommandBufferID p_cmd_buffer, AccelerationStructureID p_blas, QueryPoolID p_pool_id, uint32_t p_query) {
+#if VULKAN_RAYTRACING_ENABLED
+	const CommandBufferInfo *command_buffer = (const CommandBufferInfo *)p_cmd_buffer.id;
+	const AccelerationStructureInfo *accel_info = (const AccelerationStructureInfo *)p_blas.id;
+
+	vkCmdResetQueryPool(command_buffer->vk_command_buffer, (VkQueryPool)p_pool_id.id, p_query, 1);
+	device_functions.CmdWriteAccelerationStructuresPropertiesKHR(command_buffer->vk_command_buffer, 1, &accel_info->vk_acceleration_structure, VK_QUERY_TYPE_ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR, (VkQueryPool)p_pool_id.id, p_query);
+#endif
+}
+
+void RenderingDeviceDriverVulkan::command_compact_blas(CommandBufferID p_cmd_buffer, AccelerationStructureID p_src_blas, AccelerationStructureID p_dst_blas) {
+#if VULKAN_RAYTRACING_ENABLED
+	const CommandBufferInfo *command_buffer = (const CommandBufferInfo *)p_cmd_buffer.id;
+
+	VkCopyAccelerationStructureInfoKHR copy_info = {};
+	copy_info.sType = VK_STRUCTURE_TYPE_COPY_ACCELERATION_STRUCTURE_INFO_KHR;
+	copy_info.src = ((const AccelerationStructureInfo *)p_src_blas.id)->vk_acceleration_structure;
+	copy_info.dst = ((const AccelerationStructureInfo *)p_dst_blas.id)->vk_acceleration_structure;
+	copy_info.mode = VK_COPY_ACCELERATION_STRUCTURE_MODE_COMPACT_KHR;
+	device_functions.CmdCopyAccelerationStructureKHR(command_buffer->vk_command_buffer, &copy_info);
 #endif
 }
 

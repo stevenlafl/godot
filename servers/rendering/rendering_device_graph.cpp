@@ -1128,6 +1128,14 @@ void RenderingDeviceGraph::_run_render_commands(int32_t p_level, const RecordedC
 				const RecordedTopLevelAccelerationStructureBuildCommand *tlas_build_command = reinterpret_cast<const RecordedTopLevelAccelerationStructureBuildCommand *>(command);
 				driver->command_build_tlas(r_command_buffer, tlas_build_command->acceleration_structure, tlas_build_command->scratch_buffer, tlas_build_command->instance_buffer, tlas_build_command->instance_offset, tlas_build_command->instance_count);
 			} break;
+			case RecordedCommand::TYPE_BOTTOM_LEVEL_ACCELERATION_STRUCTURE_QUERY_COMPACTED_SIZE: {
+				const RecordedBottomLevelAccelerationStructureQueryCompactedSizeCommand *query_command = reinterpret_cast<const RecordedBottomLevelAccelerationStructureQueryCompactedSizeCommand *>(command);
+				driver->command_query_compacted_size(r_command_buffer, query_command->acceleration_structure, query_command->query_pool, query_command->query);
+			} break;
+			case RecordedCommand::TYPE_BOTTOM_LEVEL_ACCELERATION_STRUCTURE_COMPACT: {
+				const RecordedBottomLevelAccelerationStructureCompactCommand *compact_command = reinterpret_cast<const RecordedBottomLevelAccelerationStructureCompactCommand *>(command);
+				driver->command_compact_blas(r_command_buffer, compact_command->source, compact_command->destination);
+			} break;
 			case RecordedCommand::TYPE_BUFFER_CLEAR: {
 				const RecordedBufferClearCommand *buffer_clear_command = reinterpret_cast<const RecordedBufferClearCommand *>(command);
 				driver->command_clear_buffer(r_command_buffer, buffer_clear_command->buffer, buffer_clear_command->offset, buffer_clear_command->size);
@@ -1882,6 +1890,32 @@ void RenderingDeviceGraph::add_tlas_build(RDD::AccelerationStructureID p_acceler
 	usages[resource_count - 1] = RESOURCE_USAGE_ACCELERATION_STRUCTURE_READ_WRITE;
 
 	_add_command_to_graph(trackers.ptr(), usages.ptr(), usages.size(), command_index, command);
+}
+
+void RenderingDeviceGraph::add_blas_query_compacted_size(RDD::AccelerationStructureID p_blas, ResourceTracker *p_tracker, RDD::QueryPoolID p_query_pool, uint32_t p_query) {
+	int32_t command_index;
+	RecordedBottomLevelAccelerationStructureQueryCompactedSizeCommand *command = static_cast<RecordedBottomLevelAccelerationStructureQueryCompactedSizeCommand *>(_allocate_command(sizeof(RecordedBottomLevelAccelerationStructureQueryCompactedSizeCommand), command_index));
+	command->type = RecordedCommand::TYPE_BOTTOM_LEVEL_ACCELERATION_STRUCTURE_QUERY_COMPACTED_SIZE;
+	command->self_stages = RDD::PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT;
+	command->acceleration_structure = p_blas;
+	command->query_pool = p_query_pool;
+	command->query = p_query;
+
+	ResourceUsage usage = RESOURCE_USAGE_ACCELERATION_STRUCTURE_READ;
+	_add_command_to_graph(&p_tracker, &usage, 1, command_index, command);
+}
+
+void RenderingDeviceGraph::add_blas_compact(RDD::AccelerationStructureID p_src, ResourceTracker *p_src_tracker, RDD::AccelerationStructureID p_dst, ResourceTracker *p_dst_tracker) {
+	int32_t command_index;
+	RecordedBottomLevelAccelerationStructureCompactCommand *command = static_cast<RecordedBottomLevelAccelerationStructureCompactCommand *>(_allocate_command(sizeof(RecordedBottomLevelAccelerationStructureCompactCommand), command_index));
+	command->type = RecordedCommand::TYPE_BOTTOM_LEVEL_ACCELERATION_STRUCTURE_COMPACT;
+	command->self_stages = RDD::PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT;
+	command->source = p_src;
+	command->destination = p_dst;
+
+	ResourceTracker *trackers[2] = { p_src_tracker, p_dst_tracker };
+	ResourceUsage usages[2] = { RESOURCE_USAGE_ACCELERATION_STRUCTURE_READ, RESOURCE_USAGE_ACCELERATION_STRUCTURE_READ_WRITE };
+	_add_command_to_graph(trackers, usages, 2, command_index, command);
 }
 
 void RenderingDeviceGraph::add_buffer_clear(RDD::BufferID p_dst, ResourceTracker *p_dst_tracker, uint32_t p_offset, uint32_t p_size) {
@@ -2698,6 +2732,8 @@ void RenderingDeviceGraph::end(bool p_reorder_commands, bool p_full_barriers, RD
 			0, // TYPE_NONE
 			6, // TYPE_BOTTOM_LEVEL_ACCELERATION_STRUCTURE_BUILD
 			6, // TYPE_TOP_LEVEL_ACCELERATION_STRUCTURE_BUILD
+			6, // TYPE_BOTTOM_LEVEL_ACCELERATION_STRUCTURE_QUERY_COMPACTED_SIZE
+			6, // TYPE_BOTTOM_LEVEL_ACCELERATION_STRUCTURE_COMPACT
 			1, // TYPE_BUFFER_CLEAR
 			1, // TYPE_BUFFER_COPY
 			1, // TYPE_BUFFER_GET_DATA

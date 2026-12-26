@@ -362,6 +362,29 @@ Error RenderingDevice::_acceleration_structure_scratch_buffer_create(Acceleratio
 	return OK;
 }
 
+void RenderingDevice::_blas_query_compacted_size(AccelerationStructure *p_blas) {
+	if (!compaction_checked) {
+		compaction_checked = true;
+		compacted_size_query_pool = driver->compacted_size_query_pool_create(MAX_COMPACTED_SIZE_QUERIES);
+		if (compacted_size_query_pool) {
+			for (uint32_t i = 0; i < MAX_COMPACTED_SIZE_QUERIES; i++) {
+				free_compacted_size_queries.push_back(MAX_COMPACTED_SIZE_QUERIES - 1 - i);
+			}
+		}
+	}
+
+	if (p_blas->compacted_size_query == UINT32_MAX) {
+		if (free_compacted_size_queries.is_empty()) {
+			return;
+		}
+		p_blas->compacted_size_query = free_compacted_size_queries[free_compacted_size_queries.size() - 1];
+		free_compacted_size_queries.resize(free_compacted_size_queries.size() - 1);
+	}
+
+	p_blas->compacted_size_query_frame = frames_drawn;
+	draw_graph.add_blas_query_compacted_size(p_blas->driver_id, p_blas->draw_tracker, compacted_size_query_pool, p_blas->compacted_size_query);
+}
+
 void RenderingDevice::_blas_remove_tlas_dependencies(AccelerationStructure *p_blas, RID p_blas_id) {
 	for (RID id : p_blas->acceleration_structure_dependencies) {
 		AccelerationStructure *tlas = acceleration_structure_owner.get_or_null(id);
@@ -455,6 +478,7 @@ RID RenderingDevice::blas_create(Span<AccelerationStructureGeometry> p_geometrie
 	AccelerationStructure acceleration_structure;
 	acceleration_structure.type = RDD::ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL;
 	acceleration_structure.driver_id = driver->blas_create(rdd_geometries, p_flags);
+	acceleration_structure.allows_compaction = p_flags.has_flag(ACCELERATION_STRUCTURE_ALLOW_COMPACTION_BIT);
 	ERR_FAIL_COND_V_MSG(!acceleration_structure.driver_id, RID(), "Failed to create BLAS.");
 
 	acceleration_structure.draw_tracker = RDG::resource_tracker_create();
@@ -539,6 +563,7 @@ Error RenderingDevice::blas_build(RID p_blas) {
 
 	AccelerationStructure *blas = acceleration_structure_owner.get_or_null(p_blas);
 	ERR_FAIL_NULL_V_MSG(blas, ERR_INVALID_PARAMETER, "BLAS argument is not valid.");
+	ERR_FAIL_COND_V_MSG(blas->compacted, ERR_INVALID_PARAMETER, "A BLAS that has been compacted can't be built again.");
 
 	RDD::BufferID scratch_buffer;
 	if (blas->has_been_built) {
@@ -555,6 +580,71 @@ Error RenderingDevice::blas_build(RID p_blas) {
 	draw_graph.add_blas_build(blas->driver_id, scratch_buffer, blas->draw_tracker, blas->draw_trackers);
 
 	blas->invalidated = false;
+	_blas_remove_tlas_dependencies(blas, p_blas);
+
+	if (blas->allows_compaction) {
+		_blas_query_compacted_size(blas);
+	}
+
+	return OK;
+}
+
+Error RenderingDevice::blas_compact(RID p_blas) {
+	ERR_RENDER_THREAD_GUARD_V(ERR_UNAVAILABLE);
+
+	ERR_FAIL_COND_V_MSG(draw_list.active, ERR_INVALID_PARAMETER, "Compacting BLAS is forbidden during creation of a draw list.");
+	ERR_FAIL_COND_V_MSG(compute_list.active, ERR_INVALID_PARAMETER, "Compacting BLAS is forbidden during creation of a compute list.");
+	ERR_FAIL_COND_V_MSG(raytracing_list.active, ERR_INVALID_PARAMETER, "Compacting BLAS is forbidden during creation of a raytracing list.");
+
+	AccelerationStructure *blas = acceleration_structure_owner.get_or_null(p_blas);
+	ERR_FAIL_NULL_V_MSG(blas, ERR_INVALID_PARAMETER, "BLAS argument is not valid.");
+	ERR_FAIL_COND_V_MSG(blas->type != RDD::ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL, ERR_INVALID_PARAMETER, "Only a BLAS can be compacted.");
+	ERR_FAIL_COND_V_MSG(!blas->allows_compaction, ERR_INVALID_PARAMETER, "The BLAS must be created with ACCELERATION_STRUCTURE_ALLOW_COMPACTION_BIT to be compacted.");
+	ERR_FAIL_COND_V_MSG(blas->invalidated, ERR_INVALID_PARAMETER, "BLAS has not been built yet.");
+
+	if (blas->compacted) {
+		return OK;
+	}
+
+	if (blas->compacted_size_query == UINT32_MAX) {
+		// The driver can't do it, or too many were waiting when it was built.
+		return ERR_UNAVAILABLE;
+	}
+
+	if ((frames_drawn - blas->compacted_size_query_frame) < frames.size()) {
+		// The GPU may not have built it yet.
+		return ERR_BUSY;
+	}
+
+	uint64_t size = driver->compacted_size_query_get_result(compacted_size_query_pool, blas->compacted_size_query);
+	ERR_FAIL_COND_V(size == 0, ERR_CANT_ACQUIRE_RESOURCE);
+
+	RDD::AccelerationStructureID compacted_id = driver->blas_create_compacted(size);
+	ERR_FAIL_COND_V(!compacted_id, ERR_CANT_CREATE);
+
+	RDG::ResourceTracker *compacted_tracker = RDG::resource_tracker_create();
+	compacted_tracker->acceleration_structure_driver_id = compacted_id;
+	compacted_tracker->usage = RDG::RESOURCE_USAGE_ACCELERATION_STRUCTURE_READ_WRITE;
+
+	draw_graph.add_blas_compact(blas->driver_id, blas->draw_tracker, compacted_id, compacted_tracker);
+
+	// The GPU may still be tracing against the previous one.
+	AccelerationStructure to_dispose;
+	to_dispose.type = blas->type;
+	to_dispose.driver_id = blas->driver_id;
+	to_dispose.scratch_buffer = blas->scratch_buffer;
+	frames[frame].acceleration_structures_to_dispose_of.push_back(to_dispose);
+	RDG::resource_tracker_free(blas->draw_tracker);
+
+	blas->driver_id = compacted_id;
+	blas->draw_tracker = compacted_tracker;
+	blas->scratch_buffer = RDD::BufferID();
+	blas->compacted = true;
+
+	free_compacted_size_queries.push_back(blas->compacted_size_query);
+	blas->compacted_size_query = UINT32_MAX;
+
+	// The address changed, so what refers to it must be built again.
 	_blas_remove_tlas_dependencies(blas, p_blas);
 
 	return OK;
@@ -7910,6 +8000,9 @@ void RenderingDevice::_free_internal(RID p_id) {
 		AccelerationStructure *acceleration_structure = acceleration_structure_owner.get_or_null(p_id);
 		if (acceleration_structure->type == ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL) {
 			_blas_remove_tlas_dependencies(acceleration_structure, p_id);
+			if (acceleration_structure->compacted_size_query != UINT32_MAX) {
+				free_compacted_size_queries.push_back(acceleration_structure->compacted_size_query);
+			}
 		} else if (acceleration_structure->type == ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL) {
 			_tlas_remove_blas_dependencies(acceleration_structure, p_id);
 		}
@@ -9269,6 +9362,11 @@ void RenderingDevice::finalize() {
 
 	_shared_scratch_buffers_free(true);
 
+	if (compacted_size_query_pool) {
+		driver->compacted_size_query_pool_free(compacted_size_query_pool);
+		compacted_size_query_pool = RDD::QueryPoolID();
+	}
+
 	if (pipeline_cache_enabled) {
 		update_pipeline_cache(true);
 		driver->pipeline_cache_free();
@@ -9455,6 +9553,7 @@ void RenderingDevice::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("blas_create", "geometries", "flags"), &RenderingDevice::_blas_create);
 	ClassDB::bind_method(D_METHOD("tlas_create", "max_instance_count", "flags"), &RenderingDevice::tlas_create);
 	ClassDB::bind_method(D_METHOD("blas_build", "blas"), &RenderingDevice::blas_build);
+	ClassDB::bind_method(D_METHOD("blas_compact", "blas"), &RenderingDevice::blas_compact);
 	ClassDB::bind_method(D_METHOD("tlas_build", "tlas", "instances"), &RenderingDevice::_tlas_build);
 
 	ClassDB::bind_method(D_METHOD("hit_sbt_create", "raytracing_pipeline", "initial_hit_group_capacity"), &RenderingDevice::hit_sbt_create);

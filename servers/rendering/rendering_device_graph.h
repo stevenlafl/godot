@@ -105,6 +105,8 @@ public:
 			TYPE_NONE,
 			TYPE_BOTTOM_LEVEL_ACCELERATION_STRUCTURE_BUILD,
 			TYPE_TOP_LEVEL_ACCELERATION_STRUCTURE_BUILD,
+			TYPE_BOTTOM_LEVEL_ACCELERATION_STRUCTURE_QUERY_COMPACTED_SIZE,
+			TYPE_BOTTOM_LEVEL_ACCELERATION_STRUCTURE_COMPACT,
 			TYPE_BUFFER_CLEAR,
 			TYPE_BUFFER_COPY,
 			TYPE_BUFFER_GET_DATA,
@@ -359,6 +361,17 @@ private:
 		RDD::BufferID instance_buffer;
 		uint32_t instance_offset = 0;
 		uint32_t instance_count = 0;
+	};
+
+	struct RecordedBottomLevelAccelerationStructureQueryCompactedSizeCommand : RecordedCommand {
+		RDD::AccelerationStructureID acceleration_structure;
+		RDD::QueryPoolID query_pool;
+		uint32_t query = 0;
+	};
+
+	struct RecordedBottomLevelAccelerationStructureCompactCommand : RecordedCommand {
+		RDD::AccelerationStructureID source;
+		RDD::AccelerationStructureID destination;
 	};
 
 	struct RecordedBufferClearCommand : RecordedCommand {
@@ -900,6 +913,8 @@ public:
 	void begin();
 	void add_blas_build(RDD::AccelerationStructureID p_blas, RDD::BufferID p_scratch_buffer, ResourceTracker *p_dst_tracker, VectorView<ResourceTracker *> p_src_trackers);
 	void add_tlas_build(RDD::AccelerationStructureID p_tlas, RDD::BufferID p_scratch_buffer, RDD::BufferID p_instance_buffer, uint32_t p_instance_offset, uint32_t p_instance_count, ResourceTracker *p_dst_tracker, VectorView<ResourceTracker *> p_src_trackers);
+	void add_blas_query_compacted_size(RDD::AccelerationStructureID p_blas, ResourceTracker *p_tracker, RDD::QueryPoolID p_query_pool, uint32_t p_query);
+	void add_blas_compact(RDD::AccelerationStructureID p_src, ResourceTracker *p_src_tracker, RDD::AccelerationStructureID p_dst, ResourceTracker *p_dst_tracker);
 	void add_buffer_clear(RDD::BufferID p_dst, ResourceTracker *p_dst_tracker, uint32_t p_offset, uint32_t p_size);
 	void add_buffer_copy(RDD::BufferID p_src, ResourceTracker *p_src_tracker, RDD::BufferID p_dst, ResourceTracker *p_dst_tracker, RDD::BufferCopyRegion p_region);
 	void add_buffer_get_data(RDD::BufferID p_src, ResourceTracker *p_src_tracker, RDD::BufferID p_dst, RDD::BufferCopyRegion p_region);

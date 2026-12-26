@@ -1348,6 +1348,12 @@ private:
 		RDD::BufferID scratch_buffer;
 		bool has_been_built = false;
 
+		// Which query tells the size this BLAS can be compacted to, and since when.
+		bool allows_compaction = false;
+		bool compacted = false;
+		uint32_t compacted_size_query = UINT32_MAX;
+		uint64_t compacted_size_query_frame = 0;
+
 		// --- Bottom Level ---
 		Vector<RDG::ResourceTracker *> draw_trackers;
 		HashSet<RID> untracked_buffers;
@@ -1378,6 +1384,12 @@ private:
 	RDD::BufferID _shared_scratch_buffer_acquire(uint32_t p_size);
 	void _shared_scratch_buffers_free(bool p_all);
 
+	static constexpr uint32_t MAX_COMPACTED_SIZE_QUERIES = 4096;
+	RDD::QueryPoolID compacted_size_query_pool;
+	LocalVector<uint32_t> free_compacted_size_queries;
+	bool compaction_checked = false;
+
+	void _blas_query_compacted_size(AccelerationStructure *p_blas);
 	Error _acceleration_structure_scratch_buffer_create(AccelerationStructure *p_acceleration_structure);
 	void _blas_remove_tlas_dependencies(AccelerationStructure *p_blas, RID p_blas_id);
 	void _tlas_remove_blas_dependencies(AccelerationStructure *p_tlas, RID p_tlas_id);
@@ -1412,6 +1424,7 @@ public:
 	};
 
 	Error blas_build(RID p_blas);
+	Error blas_compact(RID p_blas);
 	Error tlas_build(RID p_tlas, Span<AccelerationStructureInstance> p_instances);
 
 private:

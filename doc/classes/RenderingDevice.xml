@@ -29,6 +29,15 @@
 				Builds the [param blas].
 			</description>
 		</method>
+		<method name="blas_compact" experimental="">
+			<return type="int" enum="Error" />
+			<param index="0" name="blas" type="RID" />
+			<description>
+				Copies the [param blas] into memory of just the size it needs, and frees the larger one it was built in. The [param blas] must have been created with [constant ACCELERATION_STRUCTURE_ALLOW_COMPACTION_BIT] and must have been built.
+				Returns [constant ERR_BUSY] as long as the size isn't known, which is for a few frames after [method blas_build]. Returns [constant ERR_UNAVAILABLE] if it can't be compacted, for example because the driver doesn't support it.
+				Afterwards every TLAS that contains the [param blas] must be built again before it's used, and the [param blas] itself can't be built again.
+			</description>
+		</method>
 		<method name="blas_create" experimental="">
 			<return type="RID" />
 			<param index="0" name="geometries" type="RDAccelerationStructureGeometry[]" />

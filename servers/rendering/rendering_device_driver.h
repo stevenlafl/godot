@@ -780,6 +780,13 @@ public:
 	virtual void acceleration_structure_free(AccelerationStructureID p_acceleration_structure) = 0;
 	virtual uint32_t acceleration_structure_get_scratch_size_bytes(AccelerationStructureID p_acceleration_structure) = 0;
 
+	// Compaction is optional. The pool is only valid where it's supported, and the other methods are only called with a valid one.
+	// The new BLAS can't be built again. It's empty until command_compact_blas() has been executed.
+	virtual QueryPoolID compacted_size_query_pool_create(uint32_t p_query_count) { return QueryPoolID(); }
+	virtual void compacted_size_query_pool_free(QueryPoolID p_pool_id) {}
+	virtual uint64_t compacted_size_query_get_result(QueryPoolID p_pool_id, uint32_t p_query) { return 0; }
+	virtual AccelerationStructureID blas_create_compacted(uint64_t p_size) { return AccelerationStructureID(); }
+
 	// ----- PIPELINE -----
 
 	struct PipelineShader {
@@ -803,6 +810,8 @@ public:
 
 	virtual void command_build_blas(CommandBufferID p_cmd_buffer, AccelerationStructureID p_acceleration_structure, BufferID p_scratch_buffer) = 0;
 	virtual void command_build_tlas(CommandBufferID p_cmd_buffer, AccelerationStructureID p_acceleration_structure, BufferID p_scratch_buffer, BufferID p_instance_buffer, uint32_t p_instance_offset, uint32_t p_instance_count) = 0;
+	virtual void command_query_compacted_size(CommandBufferID p_cmd_buffer, AccelerationStructureID p_blas, QueryPoolID p_pool_id, uint32_t p_query) {}
+	virtual void command_compact_blas(CommandBufferID p_cmd_buffer, AccelerationStructureID p_src_blas, AccelerationStructureID p_dst_blas) {}
 	virtual void command_bind_raytracing_pipeline(CommandBufferID p_cmd_buffer, RaytracingPipelineID p_pipeline) = 0;
 	virtual void command_bind_raytracing_uniform_set(CommandBufferID p_cmd_buffer, UniformSetID p_uniform_set, ShaderID p_shader, uint32_t p_set_index) = 0;
 
