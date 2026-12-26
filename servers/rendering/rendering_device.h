@@ -1344,8 +1344,9 @@ private:
 		HashSet<RID> acceleration_structure_dependencies;
 		bool invalidated = true;
 
-		// Scratch buffer used during build, owned by the AS.
+		// Scratch buffer used during build, owned by the AS. A BLAS only gets one once it's built again.
 		RDD::BufferID scratch_buffer;
+		bool has_been_built = false;
 
 		// --- Bottom Level ---
 		Vector<RDG::ResourceTracker *> draw_trackers;
@@ -1363,6 +1364,19 @@ private:
 
 		LocalVector<InstanceBuffer> instance_buffers;
 	};
+
+	// Scratch buffers for the first build of a BLAS, which usually is the only one.
+	struct SharedScratchBuffer {
+		RDD::BufferID driver_id;
+		uint32_t size = 0;
+		uint64_t frame_used = 0;
+	};
+
+	static constexpr uint32_t SHARED_SCRATCH_BUFFER_UNUSED_FRAMES = 16;
+	LocalVector<SharedScratchBuffer> shared_scratch_buffers;
+
+	RDD::BufferID _shared_scratch_buffer_acquire(uint32_t p_size);
+	void _shared_scratch_buffers_free(bool p_all);
 
 	Error _acceleration_structure_scratch_buffer_create(AccelerationStructure *p_acceleration_structure);
 	void _blas_remove_tlas_dependencies(AccelerationStructure *p_blas, RID p_blas_id);

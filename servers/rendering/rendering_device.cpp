@@ -299,6 +299,44 @@ RID RenderingDevice::shader_create_from_spirv(const Vector<ShaderStageSPIRVData>
 /**** ACCELERATION STRUCTURE ****/
 /********************************/
 
+RDD::BufferID RenderingDevice::_shared_scratch_buffer_acquire(uint32_t p_size) {
+	// A buffer serves one build at a time. It's only used again once the frame of that build is known to be finished,
+	// so no barriers between unrelated builds are needed.
+	SharedScratchBuffer *best = nullptr;
+	for (SharedScratchBuffer &buffer : shared_scratch_buffers) {
+		if (buffer.size >= p_size && (frames_drawn - buffer.frame_used) >= frames.size() && (best == nullptr || buffer.size < best->size)) {
+			best = &buffer;
+		}
+	}
+
+	if (best != nullptr) {
+		best->frame_used = frames_drawn;
+		return best->driver_id;
+	}
+
+	SharedScratchBuffer buffer;
+	buffer.driver_id = driver->buffer_create(p_size, RDD::BUFFER_USAGE_STORAGE_BIT | RDD::BUFFER_USAGE_DEVICE_ADDRESS_BIT, RDD::MEMORY_ALLOCATION_TYPE_GPU, frames_drawn);
+	ERR_FAIL_COND_V(!buffer.driver_id, RDD::BufferID());
+	buffer.size = p_size;
+	buffer.frame_used = frames_drawn;
+	shared_scratch_buffers.push_back(buffer);
+	buffer_memory.add(p_size);
+	return buffer.driver_id;
+}
+
+void RenderingDevice::_shared_scratch_buffers_free(bool p_all) {
+	for (uint32_t i = 0; i < shared_scratch_buffers.size();) {
+		const SharedScratchBuffer &buffer = shared_scratch_buffers[i];
+		if (p_all || (frames_drawn - buffer.frame_used) >= frames.size() + SHARED_SCRATCH_BUFFER_UNUSED_FRAMES) {
+			buffer_memory.sub(buffer.size);
+			driver->buffer_free(buffer.driver_id);
+			shared_scratch_buffers.remove_at_unordered(i);
+		} else {
+			i++;
+		}
+	}
+}
+
 Error RenderingDevice::_acceleration_structure_scratch_buffer_create(AccelerationStructure *p_acceleration_structure) {
 	uint64_t scratch_size = driver->acceleration_structure_get_scratch_size_bytes(p_acceleration_structure->driver_id);
 
@@ -502,10 +540,19 @@ Error RenderingDevice::blas_build(RID p_blas) {
 	AccelerationStructure *blas = acceleration_structure_owner.get_or_null(p_blas);
 	ERR_FAIL_NULL_V_MSG(blas, ERR_INVALID_PARAMETER, "BLAS argument is not valid.");
 
-	Error err = _acceleration_structure_scratch_buffer_create(blas);
-	ERR_FAIL_COND_V(err != OK, err);
+	RDD::BufferID scratch_buffer;
+	if (blas->has_been_built) {
+		// It's likely to be built again and again, so it keeps its scratch buffer.
+		Error err = _acceleration_structure_scratch_buffer_create(blas);
+		ERR_FAIL_COND_V(err != OK, err);
+		scratch_buffer = blas->scratch_buffer;
+	} else {
+		scratch_buffer = _shared_scratch_buffer_acquire(driver->acceleration_structure_get_scratch_size_bytes(blas->driver_id));
+		ERR_FAIL_COND_V(!scratch_buffer, ERR_CANT_CREATE);
+		blas->has_been_built = true;
+	}
 
-	draw_graph.add_blas_build(blas->driver_id, blas->scratch_buffer, blas->draw_tracker, blas->draw_trackers);
+	draw_graph.add_blas_build(blas->driver_id, scratch_buffer, blas->draw_tracker, blas->draw_trackers);
 
 	blas->invalidated = false;
 	_blas_remove_tlas_dependencies(blas, p_blas);
@@ -8332,6 +8379,7 @@ void RenderingDevice::_begin_frame(bool p_presented) {
 	// Erase pending resources.
 	GodotProfileZoneGrouped(_profile_zone, "_free_pending_resources");
 	_free_pending_resources(frame);
+	_shared_scratch_buffers_free(false);
 
 	// Advance staging buffers if used.
 	if (upload_staging_buffers.used) {
@@ -9218,6 +9266,8 @@ void RenderingDevice::finalize() {
 			driver->semaphore_free(frames[i].transfer_worker_semaphores[j]);
 		}
 	}
+
+	_shared_scratch_buffers_free(true);
 
 	if (pipeline_cache_enabled) {
 		update_pipeline_cache(true);
